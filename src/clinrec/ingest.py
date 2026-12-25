@@ -67,7 +67,25 @@ def _read_image(path: Path) -> str:
 
 
 def _read_text(path: Path) -> str:
-    return path.read_text(encoding="utf-8", errors="replace")
+    """Decode a TXT/MD file, honoring UTF-8/UTF-16 byte-order marks.
+
+    v0.11.0 — m6_fix_text_decode_bom_utf16: a UTF-8 BOM previously survived
+    into ``ocr_text`` so the canonical dedup key carried U+FEFF and a BOM copy
+    never collapsed with its plain twin; UTF-16 bytes decoded with
+    ``errors="replace"`` silently turned into U+FFFD/NUL garbage that produced
+    zero entities. Sniff the BOM, decode strictly, and skip (with a warning
+    naming the file) when the bytes are not valid text.
+    """
+    data = path.read_bytes()
+    try:
+        if data.startswith(b"\xef\xbb\xbf"):
+            return data.decode("utf-8-sig")
+        if data.startswith(b"\xff\xfe") or data.startswith(b"\xfe\xff"):
+            return data.decode("utf-16")
+        return data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        log.warning("undecodable text file skipped: %s (%s)", path, exc)
+        return ""
 
 
 def _read_rtf(path: Path) -> str:

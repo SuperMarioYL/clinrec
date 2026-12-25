@@ -97,3 +97,61 @@ def test_extractor_is_deterministic_across_runs():
     assert [(e.entity_type, e.text_span, e.start, e.end) for e in a] == [
         (e.entity_type, e.text_span, e.start, e.end) for e in b
     ]
+
+
+# ---------------------------------------------------------------------------
+# v0.11.0 — m5_fix_regex_fallback_case_insensitive
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def fallback_extractor(monkeypatch):
+    """An EntityExtractor forced onto the plain-regex path."""
+    monkeypatch.setattr("clinrec.resolve._load_medspacy", lambda: (None, False))
+    ex = EntityExtractor()
+    assert not ex.uses_medspacy
+    return ex
+
+
+def _by_type(ents):
+    out = {}
+    for e in ents:
+        out.setdefault(e.entity_type, []).append(e)
+    return out
+
+
+def test_fallback_extracts_all_caps_date_and_trimmed_provider(fallback_extractor):
+    text = "JANUARY 15, 2024. DIABETES NOTED. DR. JANE SMITH noted."
+    ents = fallback_extractor.extract(text, "rec-caps")
+    by_type = _by_type(ents)
+    assert [e.text_span for e in by_type[EntityType.DATE]] == ["JANUARY 15, 2024"]
+    assert [e.text_span for e in by_type[EntityType.CONDITION]] == ["DIABETES"]
+    assert [e.text_span for e in by_type[EntityType.PROVIDER]] == ["DR. JANE SMITH"]
+    provider = by_type[EntityType.PROVIDER][0]
+    assert text[provider.start : provider.end] == "DR. JANE SMITH"
+    assert "noted" not in provider.text_span.lower()
+
+
+def test_fallback_extracts_lowercase_month_date_and_provider(fallback_extractor):
+    text = "january 15, 2024. diabetes noted. dr. jane smith noted."
+    ents = fallback_extractor.extract(text, "rec-lower")
+    by_type = _by_type(ents)
+    assert [e.text_span for e in by_type[EntityType.DATE]] == ["january 15, 2024"]
+    assert [e.text_span for e in by_type[EntityType.CONDITION]] == ["diabetes"]
+    assert [e.text_span for e in by_type[EntityType.PROVIDER]] == ["dr. jane smith"]
+
+
+def test_fallback_title_case_extraction_unchanged(fallback_extractor):
+    text = "January 15, 2024. Diabetes noted. Dr. Jane Smith noted."
+    ents = fallback_extractor.extract(text, "rec-title")
+    by_type = _by_type(ents)
+    assert [e.text_span for e in by_type[EntityType.DATE]] == ["January 15, 2024"]
+    assert [e.text_span for e in by_type[EntityType.CONDITION]] == ["Diabetes"]
+    assert [e.text_span for e in by_type[EntityType.PROVIDER]] == ["Dr. Jane Smith"]
+
+
+def test_trims_all_lowercase_provider_span():
+    text = "dr. jane smith noted"
+    start, end, span = _trim_provider_span(text, 0, len(text))
+    assert span == "dr. jane smith"
+    assert (start, end) == (0, 14)

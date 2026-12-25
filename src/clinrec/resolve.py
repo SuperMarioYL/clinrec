@@ -112,10 +112,15 @@ def _build_rules() -> list[tuple[str, EntityType, Optional[str]]]:
         rules.append((m, EntityType.MEDICATION, rf"(?i)\b{re.escape(m)}\b"))
     for p in _PROCEDURES:
         rules.append((p, EntityType.PROCEDURE, rf"(?i)\b{re.escape(p)}\b"))
+    # v0.11.0 — m5_fix_regex_fallback_case_insensitive: the DATE/PROVIDER
+    # patterns carry no inline (?i) (unlike the literal rules above), so the
+    # regex fallback missed "JANUARY 15, 2024" / "DR. JANE SMITH" in all-caps
+    # records while the medspaCy path matched them (it compiles every pattern
+    # with re.IGNORECASE). Flag them here so both paths share one rule set.
     for pat in _DATE_PATTERNS:
-        rules.append(("date", EntityType.DATE, pat))
+        rules.append(("date", EntityType.DATE, rf"(?i){pat}"))
     for pat in _PROVIDER_PATTERNS:
-        rules.append(("provider", EntityType.PROVIDER, pat))
+        rules.append(("provider", EntityType.PROVIDER, rf"(?i){pat}"))
     return rules
 
 
@@ -226,11 +231,20 @@ def _trim_provider_span(text: str, start: int, end: int) -> tuple[int, int, str]
     tokens = span_text.split()
     if len(tokens) <= 1:
         return start, end, span_text
+    # All-lowercase spans (lowercased dictation, or the case-insensitive
+    # regex fallback matching lowercase names) carry no upper/lower clue for
+    # name-vs-verb; there the stopword list alone decides what to trim.
+    all_lower = not any(ch.isupper() for ch in span_text)
     while len(tokens) > 1:
         last = tokens[-1]
         last_word = last.rstrip(".,;:")
-        # a name part must start with an uppercase letter and not be a stopword
-        if last_word and last_word[0].isupper() and last_word.lower() not in _PROVIDER_STOPWORDS:
+        # a name part must start with an uppercase letter (or be in an
+        # all-lowercase span) and not be a stopword
+        if (
+            last_word
+            and last_word.lower() not in _PROVIDER_STOPWORDS
+            and (last_word[0].isupper() or all_lower)
+        ):
             break
         tokens.pop()
     # Recompute the end offset by walking the kept tokens forward over the
@@ -324,7 +338,14 @@ class EntityExtractor:
             if pat is None:
                 continue
             for m in re.finditer(pat, text):
-                matches.append((m.start(), m.end(), etype, m.group(0)))
+                start, end, span_text = m.start(), m.end(), m.group(0)
+                # v0.11.0 — m5_fix_regex_fallback_case_insensitive: the
+                # provider patterns now match case-insensitively like the
+                # medspaCy path, so trim trailing verbs the same way
+                # ("DR. JANE SMITH noted" -> "DR. JANE SMITH").
+                if etype == EntityType.PROVIDER:
+                    start, end, span_text = _trim_provider_span(text, start, end)
+                matches.append((start, end, etype, span_text))
         # sort by (start, -length) so the longest first span wins overlaps
         matches.sort(key=lambda t: (t[0], -(t[1] - t[0])))
         kept: list[RawEntity] = []
