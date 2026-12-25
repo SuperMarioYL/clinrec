@@ -192,7 +192,7 @@
         "image": "/assets/presentation/demo-0-light.svg",
         "imageDark": "/assets/presentation/demo-0-dark.svg",
         "command": "python examples/presentation_demo.py",
-        "output": "{\n  \"records\": 2,\n  \"duplicates_skipped\": 1,\n  \"ner_engine\": \"regex\",\n  \"model_reachable\": false,\n  \"events\": 3,\n  \"linker_modes\": [\n    \"rule-based\"\n  ],\n  \"audit_entries\": 13,\n  \"chain_integrity\": true\n}\n"
+        "output": "{\n  \"records\": 2,\n  \"duplicates_skipped\": 1,\n  \"ner_engine\": \"medspacy\",\n  \"model_reachable\": false,\n  \"events\": 3,\n  \"linker_modes\": [\n    \"rule-based\"\n  ],\n  \"audit_entries\": 13,\n  \"chain_integrity\": true\n}\n"
       }
     ]
   },

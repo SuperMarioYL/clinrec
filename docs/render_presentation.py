@@ -71,14 +71,14 @@ def render(repo):
                 else ""
             )
 
-        def card(x, y, w, title, detail, h=122):
+        def card(x, y, w, title, detail, h=122, detail_limit=2):
             return (
                 (
                     f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="12" fill="'
                     f'''{p["panel"]}" stroke="{p["line"]}"/>'''
                 )
                 + para(x + 18, y + 31, title, w - 36, 21, "ink", 2)
-                + para(x + 18, y + 83, detail, w - 36, 17, "muted", 2)
+                + para(x + 18, y + 83, detail, w - 36, 17, "muted", detail_limit)
             )
 
         def particles(cx, cy, rx, ry, count=360):
@@ -259,8 +259,8 @@ def render(repo):
                 for i, s in enumerate(steps):
                     x = 44 + i * (cw + 24)
                     if i < len(steps) - 1:
-                        b += line(f"M{x + cw} 237H{x + cw + 24}")
-                    b += card(x, 176, cw, f"{i + 1:02}  " + s["title"], s["detail"])
+                        b += line(f"M{x + cw} 254H{x + cw + 24}")
+                    b += card(x, 176, cw, f"{i + 1:02}  " + s["title"], s["detail"], 156, 3)
                 b += para(44, 379, facts["process"]["result"], 900, 20, "highlight", 2)
             save(
                 "process",
@@ -333,15 +333,26 @@ def render(repo):
         for i, step in enumerate(record["steps"]):
             label = local(site["demo"]["steps"][i]["label"])
             body = local(site["demo"]["steps"][i]["body"])
+            body_rows = textwrap.wrap(body, max(8, int(688 / (19 * 0.57)))) or [""]
+            body_bottom = 148 + (len(body_rows) - 1) * 19 * 1.4
+            divider_y = int(round(body_bottom + 35))
+            command_y = divider_y + 36
             b = (
                 txt(36, 44, f"DEMO / STEP {i + 1:02}", 13, "muted")
                 + para(36, 89, label, 688, 28, "ink", 2)
-                + para(36, 148, body, 688, 19, "muted", 3)
+                + para(36, 148, body, 688, 19, "muted", len(body_rows))
             )
-            b += f'<path d="M36 236H724" stroke="{p["line"]}"/>' + para(
-                36, 272, step["command"], 688, 16, "primary", 2
+            b += f'<path d="M36 {divider_y}H724" stroke="{p["line"]}"/>' + para(
+                36, command_y, step["command"], 688, 16, "primary", 2
             )
-            save(f"demo-{i}", 760, 330, name + " demo " + str(i + 1), body, b)
+            save(
+                f"demo-{i}",
+                760,
+                command_y + 58,
+                name + " demo " + str(i + 1),
+                body,
+                b,
+            )
 
     for mode in ["dark", "light"]:
         render_mode(mode)
