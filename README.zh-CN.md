@@ -51,7 +51,7 @@ python -m pip install -e .
 python examples/presentation_demo.py
 ```
 
-脚本在临时目录创建三份虚构 TXT，其中一份仅大小写和空白不同。实际保留 2 条记录、跳过 1 条重复，使用规则 linker 得到 3 个事件和 13 条完整哈希链记录。本次运行的 NER 是 regex 回退；安装 medspaCy 后 ner_engine 字段会体现相应路径。
+脚本在临时目录创建三份虚构 TXT，其中一份仅大小写和空白不同。实际保留 2 条记录、跳过 1 条重复，使用规则 linker 得到 3 个事件和 13 条完整哈希链记录。本次运行的 NER 为 medspaCy；medspaCy 不可用时 ner_engine 字段会标明 regex 回退。
 
 ## 用法
 
@@ -64,7 +64,7 @@ clinrec audit --export audit.jsonl
 clinrec eval --gold tests/gold.jsonl
 ```
 
-命令可能使用配置的 Ollama 服务。先用虚构样本验证环境与输出，再决定自己的接入流程；本次演示没有运行远程服务、OCR 或 gold-set 评测。
+命令可能使用配置的 Ollama 服务。`clinrec eval` 与 ingest 使用 `clinrec.toml` 中相同的 `ollama_host` 和 `ollama_model`。在同一 `state_dir` 下重复运行 `clinrec ingest` 会把新记录合并到已保存的时间线，并用持久化的哈希跳过重复传真。先用虚构样本验证环境与输出，再决定自己的接入流程；本次演示没有运行远程服务、OCR 或 gold-set 评测。
 
 ## 能力与集成
 
@@ -86,19 +86,21 @@ clinrec eval --gold tests/gold.jsonl
 
 ## 配置与边界
 
+`clinrec.toml` 按 TOML 规则解析（支持行内 `#` 注释；格式错误或非字符串值会给出清晰报错）。
+
 | clinrec.toml 键 | 默认 |
 |---|---|
 | ollama_host | http://127.0.0.1:11434 |
 | ollama_model | llama3.1:8b-instruct |
 | state_dir | .clinrec |
 
-默认模型地址在回环接口，但代码允许配置其他地址；没有网络隔离或流量监控机制。audit 的 phi_egress 是记录字段，其 False 值不证明数据绝未出机。
+默认模型地址在回环接口；若配置了其他地址并发起 chat 调用，对应结果会记录 `phi_egress=true`。代码仍没有网络隔离或流量监控机制；audit 的 phi_egress 是记录字段，其 False 值不证明数据绝未出机。
 
 去重会折叠空白并忽略大小写，不是模糊语义去重。PDF 路径不自动对无文本层页面执行 OCR；抽取失败可能被记录后跳过。实体规则和编码映射覆盖有限，日期关联采用启发式，需核对原始 evidence spans。
 
 ## 运行记录
 
-v0.8.0 的本地构造样例。脚本保留一个不监听的回环端口，令真实 linker 使用已实现的规则回退；没有调用模型。结果不验证真实病历质量、OCR、模型效果或监管要求。
+v0.11.0 的本地构造样例。脚本保留一个不监听的回环端口，令真实 linker 使用已实现的规则回退；没有调用模型。结果不验证真实病历质量、OCR、模型效果或监管要求。
 
 [输入、命令和完整输出](docs/demo-results.json)
 

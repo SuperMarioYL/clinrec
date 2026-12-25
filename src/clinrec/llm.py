@@ -2,8 +2,11 @@
 
 The genuinely new surface of the primitive: the on-prem linker normalizes
 messy OCR spans (``metformin 500 mg``, ``T2DM``, ``Colonoscopy last year``)
-to coded entities (ICD-10 / RxNorm / CPT / SNOMED-CT) **with no PHI ever
-leaving the host**. medspaCy owns span detection; the LLM role stays narrow
+to coded entities (ICD-10 / RxNorm / CPT / SNOMED-CT) through the configured
+Ollama endpoint. The default endpoint is loopback; the code neither enforces
+network isolation nor monitors egress, and it records a ``phi_egress`` flag
+on a result whenever a chat call is attempted against a non-loopback
+configured host. medspaCy owns span detection; the LLM role stays narrow
 (normalize → code), which de-risks the 8B-on-prem quality bar.
 
 When the Ollama daemon is not running (a fresh `git clone` with no model
@@ -14,11 +17,13 @@ which path produced each code (``llm_model_id`` distinguishes them).
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import logging
 import re
 from dataclasses import dataclass
 from typing import Optional
+from urllib.parse import urlparse
 
 from .models import CodeSystem, EntityType
 
@@ -232,6 +237,32 @@ def _parse_llm_json(raw: str) -> Optional[dict]:
     return None
 
 
+def _is_loopback_host(host: str) -> bool:
+    """True when the configured Ollama host is a loopback address.
+
+    v0.11.0 — m1_fix_phi_egress_attestation: the default endpoint is loopback
+    (127.0.0.1 / localhost / ::1); a configured non-loopback host is accepted
+    by the code (it does not enforce network isolation) but a chat call to it
+    is recorded as phi_egress=True so the audit field reflects an actual
+    egress attempt instead of the default False.
+    """
+    if not host:
+        return False
+    candidate = host if "://" in host else f"//{host}"
+    try:
+        hostname = urlparse(candidate).hostname
+    except ValueError:
+        return False
+    if not hostname:
+        return False
+    if hostname.lower() == "localhost" or hostname.lower().endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        return False
+
+
 @dataclass
 class LinkResult:
     normalized_code: str
@@ -240,6 +271,10 @@ class LinkResult:
     llm_model_id: str
     prompt_sha256: str
     output_sha256: str
+    # v0.11.0 — m1_fix_phi_egress_attestation: recorded when a chat call is
+    # attempted against a non-loopback configured host; an audit flag, not an
+    # enforcement claim.
+    phi_egress: bool = False
 
 
 class Linker:
@@ -324,8 +359,13 @@ class Linker:
     ) -> LinkResult:
         prompt = _PROMPT_TEMPLATE.format(span=span, etype=entity_type.value)
         prompt_sha = _sha(prompt)
+        # v0.11.0 — m1_fix_phi_egress_attestation: a chat attempt against a
+        # non-loopback configured host is recorded on every result this path
+        # returns (success, parse failure, malformed fields, chat error).
+        egress = False
         try:
             client = self._get_client()
+            egress = not _is_loopback_host(self.host)
             resp = client.chat(
                 model=self.model,
                 messages=[
@@ -356,6 +396,7 @@ class Linker:
                 llm_model_id="rule-based",
                 prompt_sha256=prompt_sha,
                 output_sha256=_sha(f"{rb_code}|{rb_sys.value}|{rb_conf}"),
+                phi_egress=egress,
             )
 
         raw = (resp.get("message", {}).get("content", "") or "").strip()
@@ -370,14 +411,32 @@ class Linker:
                 llm_model_id=self.model,
                 prompt_sha256=prompt_sha,
                 output_sha256=output_sha,
+                phi_egress=egress,
             )
 
-        code = str(parsed.get("code", "")).strip()
+        # v0.11.0 — m7_fix_llm_confidence_malformed_fallback: a syntactically
+        # valid JSON reply with unexpected field types (e.g. confidence "high"
+        # or a list) is the same class of upstream misbehavior as a chat error
+        # or unparseable JSON; degrade to the replayable rule-based result
+        # instead of raising ValueError out of ingest/eval before state.save.
         try:
-            sys_ = CodeSystem(str(parsed.get("system", "")).strip())
-        except ValueError:
-            sys_ = rb_sys
-        conf = float(parsed.get("confidence", 0.0) or 0.0)
+            code = str(parsed.get("code", "")).strip()
+            try:
+                sys_ = CodeSystem(str(parsed.get("system", "")).strip())
+            except ValueError:
+                sys_ = rb_sys
+            conf = float(parsed.get("confidence", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            log.warning("malformed LLM reply fields; falling back to rule-based")
+            return LinkResult(
+                normalized_code=rb_code,
+                code_sys=rb_sys,
+                confidence=rb_conf,
+                llm_model_id="rule-based",
+                prompt_sha256=prompt_sha,
+                output_sha256=_sha(f"{rb_code}|{rb_sys.value}|{rb_conf}"),
+                phi_egress=egress,
+            )
         conf = max(0.0, min(1.0, conf))
 
         if not code:
@@ -392,6 +451,7 @@ class Linker:
             llm_model_id=self.model,
             prompt_sha256=prompt_sha,
             output_sha256=output_sha,
+            phi_egress=egress,
         )
 
 

@@ -46,7 +46,7 @@ Type "q"
 Enter
 Sleep 1s
 
-# 4. audit export — the regulator-reviewable audit log (no PHI egress)
+# 4. audit export — the regulator-reviewable audit log (flags recorded, egress not enforced)
 Type "clinrec audit --export audit.jsonl"
 Enter
 Sleep 2s

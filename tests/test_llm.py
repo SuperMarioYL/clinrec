@@ -200,3 +200,100 @@ def test_rule_based_coder_prefers_longest_drug_name():
     assert code == "253145"
     assert sys_ == CodeSystem.RXNORM
     assert conf == 0.70
+
+
+# ---------------------------------------------------------------------------
+# v0.11.0 — phi_egress attestation + malformed LLM reply field fallback
+# ---------------------------------------------------------------------------
+
+
+def _linker_with_chat(content, host="http://127.0.0.1:11434"):
+    lk = Linker(host=host)
+    lk._available = True
+    fake_client = type(
+        "C",
+        (),
+        {
+            "chat": lambda self, *a, **k: {"message": {"content": content}},
+            "list": lambda self: {},
+        },
+    )()
+    lk._client = fake_client
+    return lk
+
+
+def test_linker_marks_non_loopback_chat_attempt_phi_egress():
+    """v0.11.0 m1_fix_phi_egress_attestation — a chat call attempted against a
+    non-loopback configured host records phi_egress=True on the LinkResult."""
+    lk = _linker_with_chat(
+        '{"code": "E11.9", "system": "ICD-10", "confidence": 0.9}',
+        host="http://10.0.0.5:11434",
+    )
+    res = lk.link("diabetes", EntityType.CONDITION)
+    assert res.llm_model_id == DEFAULT_MODEL
+    assert res.phi_egress is True
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "http://127.0.0.1:11434",
+        "http://localhost:11434",
+        "http://[::1]:11434",
+        "http://127.0.0.2:11434",
+    ],
+)
+def test_linker_loopback_chat_keeps_phi_egress_false(host):
+    """v0.11.0 m1 — loopback hosts (127.0.0.0/8, localhost, ::1) keep the flag
+    False."""
+    lk = _linker_with_chat(
+        '{"code": "E11.9", "system": "ICD-10", "confidence": 0.9}', host=host
+    )
+    res = lk.link("diabetes", EntityType.CONDITION)
+    assert res.llm_model_id == DEFAULT_MODEL
+    assert res.phi_egress is False
+
+
+def test_linker_rule_based_fallback_keeps_phi_egress_false():
+    """v0.11.0 m1 — when no chat call is attempted (Ollama unavailable), a
+    non-loopback configured host still records phi_egress=False."""
+    lk = Linker(host="http://10.0.0.5:11434")
+    lk._available = False
+    res = lk.link("diabetes", EntityType.CONDITION)
+    assert res.llm_model_id == "rule-based"
+    assert res.phi_egress is False
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        '{"code": "E11.9", "system": "ICD-10", "confidence": "high"}',
+        '{"code": "E11.9", "system": "ICD-10", "confidence": ["high"]}',
+    ],
+)
+def test_linker_malformed_confidence_falls_back_to_rule_based(content):
+    """v0.11.0 m7_fix_llm_confidence_malformed_fallback — a JSON reply whose
+    confidence field is a string/list must degrade to the replayable
+    rule-based result instead of raising ValueError out of ingest/eval."""
+    lk = _linker_with_chat(content)
+    res = lk.link("diabetes", EntityType.CONDITION)
+    rb_code, rb_sys, rb_conf = rule_based_code("diabetes", EntityType.CONDITION)
+    assert res.normalized_code == rb_code
+    assert res.code_sys == rb_sys
+    assert res.confidence == rb_conf
+    assert res.llm_model_id == "rule-based"
+    assert res.prompt_sha256  # the LLM attempt is still auditable
+    expected = hashlib.sha256(
+        f"{rb_code}|{rb_sys.value}|{rb_conf}".encode("utf-8")
+    ).hexdigest()
+    assert res.output_sha256 == expected
+
+
+def test_linker_valid_numeric_confidence_keeps_llm_result():
+    """v0.11.0 m7 control — a valid numeric confidence still returns the LLM
+    result unchanged."""
+    lk = _linker_with_chat('{"code": "E11.9", "system": "ICD-10", "confidence": 0.9}')
+    res = lk.link("diabetes", EntityType.CONDITION)
+    assert res.llm_model_id == DEFAULT_MODEL
+    assert res.normalized_code == "E11.9"
+    assert res.confidence == 0.9

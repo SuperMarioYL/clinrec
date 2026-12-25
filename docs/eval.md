@@ -40,6 +40,11 @@ clinrec eval
 clinrec eval --gold tests/gold.jsonl
 ```
 
+`clinrec eval` resolves `ollama_host` and `ollama_model` from `clinrec.toml`
+through the same config-to-linker path as `clinrec ingest` (v0.11.0), so an
+on-prem deployment is evaluated against its configured endpoint and model, not
+the built-in defaults.
+
 A missing path, an unreadable file or a malformed JSON line is a clean error
 naming the path (and line); the command exits 1 instead of falling back to a
 different set. A gold set with no scorable rows — an empty file, or rows the

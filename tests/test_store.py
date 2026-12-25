@@ -113,3 +113,26 @@ def test_state_load_non_object_document_raises_state_error(tmp_path):
     state.path.write_text("[]", encoding="utf-8")
     with pytest.raises(StateError):
         state.load()
+
+
+def test_state_save_atomic_leaves_previous_state_on_failure(tmp_path):
+    """v0.11.0 m4_fix_state_save_atomic — a mid-save failure must leave the
+    previous state.json byte-for-byte intact (and no temp file behind) instead
+    of truncating the only persisted copy."""
+    state = State(state_dir=tmp_path / ".clinrec")
+    tl = _timeline()
+    dedup = Deduplicator()
+    dedup.add(content_sha256("diabetes"))
+    state.save(tl, dedup, config={"ollama_model": "llama3.1:8b-instruct"})
+    before = state.path.read_bytes()
+
+    with pytest.raises(TypeError):
+        state.save(_timeline(), Deduplicator(), config={"bad": object()})
+
+    assert state.path.read_bytes() == before
+    loaded_tl, loaded_dedup, cfg = state.load()
+    assert loaded_tl.patient_pseudonym == "p1"
+    assert len(loaded_tl.audit_chain) == len(tl.audit_chain)
+    assert loaded_dedup.is_duplicate(content_sha256("diabetes"))
+    assert cfg["ollama_model"] == "llama3.1:8b-instruct"
+    assert sorted(p.name for p in state.dir.iterdir()) == ["state.json"]

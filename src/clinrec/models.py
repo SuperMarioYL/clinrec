@@ -115,9 +115,11 @@ class Entity(BaseModel):
 class AuditEntry(BaseModel):
     """One row of the regulator-reviewable audit chain.
 
-    The ``phi_egress`` flag is the primitive's invariant: it is **always**
-    False because the LLM linker runs on-prem (Ollama) and no input or
-    output ever leaves the host. A regulator can replay every extraction
+    The ``phi_egress`` flag is an audit field: it defaults to False and is
+    recorded True on a link step that attempts a chat call against a
+    non-loopback configured Ollama host. A stored False is not evidence that
+    no data left the host — the code neither enforces network isolation nor
+    monitors egress (see README). A regulator can replay every extraction
     step from the local sha-256 artifacts.
     """
 

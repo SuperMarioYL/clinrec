@@ -149,3 +149,40 @@ def test_load_gold_malformed_line_names_line(tmp_path):
     with pytest.raises(GoldFileError) as exc:
         load_gold(p)
     assert "line 2" in str(exc.value)
+
+
+def test_run_eval_uses_supplied_linker_host_and_model(monkeypatch):
+    """v0.11.0 m9_fix_eval_uses_ollama_config — run_eval scores through the
+    supplied Linker, so the CLI's config-resolved host/model are the endpoints
+    contacted (no fallback to the default host/model)."""
+    import sys
+    import types
+
+    from clinrec.llm import Linker
+
+    calls = {"hosts": [], "models": []}
+
+    class _Client:
+        def __init__(self, host):
+            calls["hosts"].append(host)
+
+        def list(self):
+            return {}
+
+        def chat(self, model, messages, options=None):
+            calls["models"].append(model)
+            return {
+                "message": {
+                    "content": '{"code": "E11.9", "system": "ICD-10", "confidence": 0.9}'
+                }
+            }
+
+    monkeypatch.setitem(sys.modules, "ollama", types.SimpleNamespace(Client=_Client))
+    linker = Linker(model="custom-model", host="http://127.0.0.1:9999")
+    report = run_eval(
+        gold=[{"text": "diabetes", "type": "CONDITION", "code": "E11.9", "system": "ICD-10"}],
+        linker=linker,
+    )
+    assert report.linker_metrics.n == 1
+    assert calls["hosts"] == ["http://127.0.0.1:9999"]
+    assert set(calls["models"]) == {"custom-model"}

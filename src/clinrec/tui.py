@@ -79,8 +79,32 @@ def _event_detail(ev: TimelineEvent) -> Table:
     return table
 
 
+def _phi_egress_note(timeline: ClinicalTimeline) -> str:
+    """Report recorded phi_egress flags without claiming egress was prevented.
+
+    v0.11.0 — m1_fix_phi_egress_attestation: ``phi_egress`` is an audit field,
+    not a network-isolation guarantee. State only what flags were recorded and
+    point at the README boundary instead of claiming "no PHI egress".
+    """
+    flagged = [e for e in timeline.audit_chain if e.phi_egress]
+    if not flagged:
+        return (
+            "phi_egress flags recorded: none (audit field only; "
+            "egress is not enforced or monitored — see README)"
+        )
+    names = ", ".join(f"{e.op}:{e.audit_id}" for e in flagged[:3])
+    more = f", +{len(flagged) - 3} more" if len(flagged) > 3 else ""
+    return (
+        f"phi_egress flags recorded: {len(flagged)} ({names}{more}) "
+        "— see README: egress is not enforced or monitored"
+    )
+
+
 def _audit_table(timeline: ClinicalTimeline) -> Table:
-    table = Table(title="Audit Chain (regulator-reviewable, no PHI egress)")
+    table = Table(
+        title="Audit Chain (regulator-reviewable)",
+        caption=_phi_egress_note(timeline),
+    )
     table.add_column("#", style="dim", width=4)
     table.add_column("op")
     table.add_column("input_sha256", overflow="fold", max_width=18)
@@ -117,6 +141,7 @@ def run_timeline_tui(
 
     while True:
         console.rule("[bold]ClinRec Timeline[/bold]")
+        console.print(f"[dim]{_phi_egress_note(timeline)}[/dim]")
         console.print(_events_table(timeline))
         console.print(
             "\n[dim]Enter an event # to drill in, 'a' for the full audit chain, 'q' to quit.[/dim]"

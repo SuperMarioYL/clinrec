@@ -68,7 +68,7 @@
         "detail": "Thirteen audit entries"
       }
     ],
-    "result": "Regex-path example; no model or clinical validation."
+    "result": "medspaCy-path example; no model or clinical validation."
   },
   "integrations": {
     "title": "Document inputs and review outputs",

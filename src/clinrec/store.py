@@ -8,6 +8,8 @@ state are plain JSON so a regulator or operator can inspect them directly.
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -75,8 +77,28 @@ class State:
             "dedup": dedup.to_state(),
             "config": config or {},
         }
-        with self.path.open("w", encoding="utf-8") as fh:
-            json.dump(payload, fh, indent=2, sort_keys=True)
+        # v0.11.0 — m4_fix_state_save_atomic: serialize the complete document
+        # into a temp file in the state dir, fsync, then atomically replace
+        # the destination. Opening self.path with "w" truncated the previous
+        # valid state before json.dump finished, so a mid-save failure (e.g.
+        # an unserializable config value) destroyed the operator's only state
+        # copy. On failure the temp file is removed and self.path is untouched.
+        tmp_path: Optional[Path] = None
+        try:
+            fd, tmp_name = tempfile.mkstemp(dir=self.dir, prefix=".state-", suffix=".tmp")
+            tmp_path = Path(tmp_name)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2, sort_keys=True)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, self.path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink()
+                except FileNotFoundError:
+                    pass
         return self.path
 
     def load(self) -> tuple[ClinicalTimeline, Deduplicator, dict]:

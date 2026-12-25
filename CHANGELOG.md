@@ -5,6 +5,21 @@ All notable changes to ClinRec are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.0] - 2026-12-26
+
+### Fixed
+
+- **m1_fix_phi_egress_attestation** (`src/clinrec/llm.py`, `src/clinrec/cli.py`, `src/clinrec/tui.py`, `src/clinrec/models.py`): `phi_egress` was always left at its default `False` and the ingest summary, TUI title and `audit --export` message printed "no PHI ever left the host" / "no PHI egress" as if the stored boolean were an egress attestation. `Linker` now detects whether the configured Ollama host is loopback (`localhost`, `127.0.0.0/8`, `::1`) and sets `phi_egress=True` on every result from a chat call attempted against a non-loopback host; `TimelineAssembler` already propagates the flag into the link audit entry persisted in `state.json`. The ingest summary, TUI header/audit table and `audit --export` now report only the recorded flags ("phi_egress flags recorded: none" or the flagged entries) and point at the README boundary that egress is not enforced or monitored; the flagged FAIL diagnostic and chain verification remain.
+- **m2_fix_event_status_per_span_historical** (`src/clinrec/timeline.py`): historicalness is computed per evidence span instead of one group-level boolean, so a merged event with a current non-negated mention stays `active` rather than being flipped to `resolved` by a historical span; all-negated precedence is unchanged.
+- **m3_fix_ingest_merges_persisted_state** (`src/clinrec/cli.py`): a later `clinrec ingest` in the same `state_dir` now loads the persisted state, seeds the deduplicator from the stored `seen` hashes, rebuilds the audit chain from prior entries and merges new records/entities/events instead of overwriting the previous timeline and audit history. A re-fax folder reports duplicates skipped and leaves the persisted state intact.
+- **m4_fix_state_save_atomic** (`src/clinrec/store.py`): `State.save` serializes into a temporary file in the state directory, flushes and fsyncs it, then atomically replaces `state.json`; a mid-save failure removes the temp file and leaves the previous valid state byte-for-byte intact.
+- **m5_fix_regex_fallback_case_insensitive** (`src/clinrec/resolve.py`): fallback date/provider patterns compile case-insensitively like the medspaCy rule set, and provider matches run through `_trim_provider_span`, so all-caps records keep onset dates and providers.
+- **m6_fix_text_decode_bom_utf16** (`src/clinrec/ingest.py`): `_read_text` decodes UTF-8/UTF-16 BOMs and strict UTF-8, logging a warning and skipping undecodable files instead of persisting U+FFFD/NUL garbage; BOM/UTF-16 copies deduplicate with their plain twin.
+- **m7_fix_llm_confidence_malformed_fallback** (`src/clinrec/llm.py`): non-numeric LLM reply fields (`confidence: "high"` or a list) degrade to the replayable rule-based `LinkResult` instead of raising `ValueError` and aborting ingest/eval before `state.save`.
+- **m8_fix_ingest_summary_observed_engine** (`src/clinrec/cli.py`): the ingest summary's linker-engine row is derived from the engines that actually produced the coded links (`ollama`, `ollama + rule-based fallback`, `rule-based (ollama fallback)`, or `rule-based (ollama down)`) rather than the cached availability probe.
+- **m9_fix_eval_uses_ollama_config** (`src/clinrec/cli.py`): `clinrec eval` resolves `ollama_host` and `ollama_model` from `clinrec.toml` through the same config-to-Linker helper as ingest instead of contacting the default host/model.
+- **m10_fix_config_inline_toml_comments** (`src/clinrec/cli.py`): `clinrec.toml` is parsed with `tomllib`; inline comments no longer leak into values, known keys are validated as strings, and malformed TOML or wrong-typed values produce a clean error naming `clinrec.toml` and exit 1.
+
 ## [0.10.0] - 2026-11-22
 
 ### Fixed

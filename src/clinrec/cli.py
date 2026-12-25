@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import json
 import logging
+import tomllib
+from datetime import date
 from pathlib import Path
 from typing import Optional
 
@@ -25,6 +27,7 @@ from .audit import AuditChain
 from .dedup import Deduplicator
 from .ingest import ingest_folder
 from .llm import DEFAULT_HOST, DEFAULT_MODEL, Linker
+from .models import ClinicalTimeline, EntityType
 from .resolve import EntityExtractor
 from .store import State, StateError
 from .timeline import TimelineAssembler
@@ -52,7 +55,7 @@ def _write_config(path: Path, host: str, model: str, state_dir: str = ".clinrec"
     path.parent.mkdir(parents=True, exist_ok=True)
     body = (
         "# clinrec local config — operator-managed, never shipped.\n"
-        "# PHI never leaves this host; ollama runs on-box.\n"
+        "# Configure your local Ollama endpoint; egress is not enforced or monitored.\n"
         f'ollama_host = "{host}"\n'
         f'ollama_model = "{model}"\n'
         f'state_dir = "{state_dir}"\n'
@@ -62,16 +65,87 @@ def _write_config(path: Path, host: str, model: str, state_dir: str = ".clinrec"
 
 
 def _read_config(path: Path) -> dict:
+    """Parse clinrec.toml with TOML rules (inline comments, validation).
+
+    v0.11.0 — m10_fix_config_inline_toml_comments: the previous line parser
+    kept the closing quote and trailing ``# comment`` in the value, so a
+    hand-edited ``ollama_host = "http://10.0.0.5:11434"  # on-prem box`` was
+    passed to the Linker verbatim and ``state_dir`` created a literal
+    directory named after the comment. Parse with the standard-library
+    ``tomllib``, require the known keys to be strings, and report malformed
+    TOML or wrong-typed values as a clean CLI error naming clinrec.toml.
+    """
     if not path.exists():
         return dict(CONFIG_DEFAULTS)
+    try:
+        raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        detail = " ".join(str(exc).split())
+        console.print(f"[red]could not read clinrec.toml:[/red] {path} ({detail})")
+        raise typer.Exit(code=1)
     cfg = dict(CONFIG_DEFAULTS)
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        cfg[k.strip()] = v.strip().strip('"').strip("'")
+    for key in CONFIG_DEFAULTS:
+        if key in raw:
+            if not isinstance(raw[key], str):
+                console.print(
+                    f"[red]invalid clinrec.toml:[/red] {path} ({key} must be a string)"
+                )
+                raise typer.Exit(code=1)
+            cfg[key] = raw[key]
     return cfg
+
+
+def _linker_from_config(cfg: dict) -> Linker:
+    """Build the on-prem Linker from clinrec.toml (shared by ingest and eval).
+
+    v0.11.0 — m9_fix_eval_uses_ollama_config: eval previously built a default
+    Linker() and ignored clinrec.toml, while ingest honored the configured
+    host/model. Both commands now resolve the same endpoint/model.
+    """
+    return Linker(
+        model=cfg.get("ollama_model", DEFAULT_MODEL),
+        host=cfg.get("ollama_host", DEFAULT_HOST),
+    )
+
+
+def _phi_egress_summary(entries) -> str:
+    """Describe recorded phi_egress flags without claiming egress was blocked.
+
+    v0.11.0 — m1_fix_phi_egress_attestation: a stored False is an audit field
+    default, not evidence that no data left the host; report only what flags
+    were recorded and point at the README boundary.
+    """
+    flagged = [e for e in entries if e.phi_egress]
+    if not flagged:
+        return (
+            "phi_egress flags recorded: none "
+            "(audit field only; egress is not enforced or monitored — see README)"
+        )
+    names = ", ".join(f"{e.op}:{e.audit_id}" for e in flagged[:3])
+    more = f", +{len(flagged) - 3} more" if len(flagged) > 3 else ""
+    return (
+        f"phi_egress flags recorded: {len(flagged)} ({names}{more}) "
+        "— see README: egress is not enforced or monitored"
+    )
+
+
+def _linker_engine_label(observed: set[str], linker: Linker) -> str:
+    """Derive the ingest summary linker row from engines that actually linked.
+
+    v0.11.0 — m8_fix_ingest_summary_observed_engine: the row previously said
+    "ollama" whenever the cached list() probe succeeded, even if every chat()
+    fell back to rule-based. Report the observed engines instead; with no
+    observed links fall back to the availability label.
+    """
+    if not observed:
+        return "ollama" if linker.is_available() else "rule-based (ollama down)"
+    if observed == {"rule-based"}:
+        if linker.is_available():
+            return "rule-based (ollama fallback)"
+        return "rule-based (ollama down)"
+    if "rule-based" in observed:
+        return "ollama + rule-based fallback"
+    return "ollama"
 
 
 def _state_from_config() -> State:
@@ -184,10 +258,25 @@ def ingest(
 ) -> None:
     """OCR + content-hash dedup + medspaCy NER + on-prem link + timeline assemble."""
     cfg = _read_config(Path("clinrec.toml"))
-    linker = Linker(model=cfg.get("ollama_model", DEFAULT_MODEL), host=cfg.get("ollama_host", DEFAULT_HOST))
+    linker = _linker_from_config(cfg)
     extractor = EntityExtractor()
-    audit = AuditChain()
-    dedup = Deduplicator()
+    state = State(cfg.get("state_dir", ".clinrec"))
+
+    prior_timeline = None
+    if state.exists():
+        # v0.11.0 — m3_fix_ingest_merges_persisted_state: a later ingest in the
+        # same state_dir merges into the persisted timeline and dedup set
+        # instead of overwriting the previous records, entities, events and
+        # audit history. Seed the deduper from the persisted seen hashes and
+        # rebuild the audit chain from the prior entries so new entries chain
+        # onto the existing tail.
+        prior_timeline, dedup, _prior_cfg = _load_state(state)
+        audit = AuditChain.from_state(
+            [e.model_dump(mode="json") for e in prior_timeline.audit_chain]
+        )
+    else:
+        dedup = Deduplicator()
+        audit = AuditChain()
 
     console.rule(f"[bold]Ingesting[/bold] {folder}")
     # v0.8.0 — fix-ingest-bad-folder-traceback: a typo'd or missing folder is
@@ -199,7 +288,7 @@ def ingest(
     except NotADirectoryError:
         console.print(f"[red]folder not found or not a directory:[/red] {folder}")
         raise typer.Exit(code=1)
-    if not records:
+    if not records and prior_timeline is None:
         console.print("[yellow]No records ingested (folder empty or all duplicates).[/yellow]")
         raise typer.Exit(code=1)
 
@@ -216,23 +305,50 @@ def ingest(
             output_sha256=rec.raw_text_sha256,
         )
 
-    assembler = TimelineAssembler(extractor=extractor, linker=linker, audit=audit)
-    timeline = assembler.assemble(records, patient_pseudonym=patient)
+    new_entities = []
+    timeline = prior_timeline
+    if records:
+        assembler = TimelineAssembler(extractor=extractor, linker=linker, audit=audit)
+        assembled = assembler.assemble(records, patient_pseudonym=patient)
+        new_entities = assembled.entities
+        if prior_timeline is not None:
+            # Merge the newly assembled records/entities/events into the
+            # persisted timeline; assembled.audit_chain already carries the
+            # prior entries plus this run's entries chained onto them.
+            merged_events = sorted(
+                list(prior_timeline.events) + list(assembled.events),
+                key=lambda ev: (ev.onset_date or date.min, ev.normalized_code),
+            )
+            timeline = ClinicalTimeline(
+                patient_pseudonym=assembled.patient_pseudonym,
+                records=list(prior_timeline.records) + list(assembled.records),
+                entities=list(prior_timeline.entities) + list(assembled.entities),
+                events=merged_events,
+                audit_chain=assembled.audit_chain,
+                created_at=prior_timeline.created_at,
+            )
+        else:
+            timeline = assembled
 
-    state = State(cfg.get("state_dir", ".clinrec"))
     state_path = state.save(timeline, dedup, config=cfg)
+
+    observed_engines = {
+        e.llm_model_id
+        for e in new_entities
+        if e.entity_type not in (EntityType.DATE, EntityType.PROVIDER)
+    }
 
     summary = Table(title="Ingest summary", show_header=False)
     summary.add_column("k", style="cyan")
     summary.add_column("v", overflow="fold")
-    summary.add_row("records", str(len(records)))
+    summary.add_row("records", str(len(timeline.records)))
     summary.add_row("duplicates skipped", str(dedup.duplicates_seen))
     summary.add_row("entities (coded)", str(len(timeline.entities)))
     summary.add_row("timeline events (de-dup)", str(len(timeline.events)))
     summary.add_row("audit entries", str(len(timeline.audit_chain)))
-    summary.add_row("phi_egress", "[green]False[/green] (primitive invariant)")
+    summary.add_row("phi_egress flags", _phi_egress_summary(timeline.audit_chain))
     summary.add_row("NER engine", "medspaCy" if extractor.uses_medspacy else "regex fallback")
-    summary.add_row("linker engine", "ollama" if linker.is_available() else "rule-based (ollama down)")
+    summary.add_row("linker engine", _linker_engine_label(observed_engines, linker))
     summary.add_row("state", str(state_path))
     console.print(summary)
     console.print(
@@ -366,11 +482,16 @@ def audit(
     if export is not None:
         out = chain.export(export)
         console.print(f"[green]exported[/green] {len(chain)} audit entries → {out}")
-        invariant = chain.verify_invariant()
-        console.print(
-            f"[green]phi_egress invariant[/green]: "
-            f"{'PASS — no PHI ever left the host' if invariant else '[red]FAIL — investigate[/red]'}"
-        )
+        # v0.11.0 — m1_fix_phi_egress_attestation: report the flags that were
+        # recorded (and the README boundary) rather than claiming "no PHI ever
+        # left the host" from a default-False audit field.
+        if chain.verify_invariant():
+            console.print(
+                "[green]phi_egress flags recorded: none[/green] "
+                "(audit field only; egress is not enforced or monitored — see README)"
+            )
+        else:
+            console.print(f"[red]FAIL[/red] — {_phi_egress_summary(chain.entries)}")
         chain_ok = chain.verify_chain_integrity()
         console.print(
             f"[green]audit chain integrity[/green]: "
@@ -407,8 +528,13 @@ def eval(
             raise typer.Exit(code=1)
     # v0.10.0 — fix-eval-empty-gold-set-passes: a zero-item set is not a
     # measurement, so it must not print a PASS verdict.
+    #
+    # v0.11.0 — m9_fix_eval_uses_ollama_config: eval resolves ollama_host and
+    # ollama_model from clinrec.toml like ingest instead of using Linker()
+    # defaults.
+    cfg = _read_config(Path("clinrec.toml"))
     try:
-        report = run_eval(gold=gold_set)
+        report = run_eval(gold=gold_set, linker=_linker_from_config(cfg))
     except EmptyGoldSetError as exc:
         console.print(f"[red]eval cannot produce a verdict:[/red] {exc}")
         raise typer.Exit(code=1)
@@ -437,7 +563,7 @@ def main(
         help="Print the clinrec version and exit.",
     ),
 ) -> None:
-    """On-prem clinical-timeline primitive. PHI never leaves the host."""
+    """On-prem clinical-timeline primitive."""
     level = logging.DEBUG if verbose else logging.WARNING
     logging.basicConfig(level=level, format="%(levelname)s %(name)s: %(message)s")
 

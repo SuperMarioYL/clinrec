@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -10,6 +12,38 @@ from typer.testing import CliRunner
 from clinrec.cli import app
 
 runner = CliRunner()
+
+
+def _install_fake_ollama(monkeypatch, *, list_ok=True, chat=None):
+    """Replace the ollama module used by Linker._get_client with a stub.
+
+    ``chat(prompt)`` returns the response dict or raises; ``list_ok=False``
+    makes the availability probe fail. Returns a record of hosts/models/prompts.
+    """
+    calls = {"hosts": [], "models": [], "prompts": []}
+
+    class _Client:
+        def __init__(self, host):
+            calls["hosts"].append(host)
+
+        def list(self):
+            if not list_ok:
+                raise ConnectionError("ollama down")
+            return {}
+
+        def chat(self, model, messages, options=None):
+            prompt = messages[-1]["content"] if messages else ""
+            calls["models"].append(model)
+            calls["prompts"].append(prompt)
+            return chat(prompt)
+
+    fake = types.SimpleNamespace(Client=_Client)
+    monkeypatch.setitem(sys.modules, "ollama", fake)
+    return calls
+
+
+def _ok_chat(_prompt):
+    return {"message": {"content": '{"code": "E11.9", "system": "ICD-10", "confidence": 0.9}'}}
 
 
 def _write_sample(folder: Path) -> None:
@@ -119,7 +153,7 @@ def test_cli_audit_export_jsonl(tmp_path, monkeypatch):
     for line in lines:
         row = json.loads(line)
         assert row["phi_egress"] is False
-    assert "phi_egress invariant" in res.stdout
+    assert "phi_egress flags recorded: none" in res.stdout
     assert "PASS" in res.stdout
 
 
@@ -545,3 +579,351 @@ def test_cli_timeline_json_mixed_historical_current_is_active(tmp_path, monkeypa
     # both non-negated mentions remain attached as evidence spans
     non_negated = [s for s in afib[0]["evidence_spans"] if not s["is_negated"]]
     assert len(non_negated) == 2
+
+
+# ---------------------------------------------------------------------------
+# v0.11.0 — phi_egress attestation, state merging, atomic save, config TOML,
+# observed linker engine, eval config wiring
+# ---------------------------------------------------------------------------
+
+
+def test_cli_ingest_non_loopback_host_records_phi_egress(tmp_path, monkeypatch):
+    """v0.11.0 m1_fix_phi_egress_attestation — a chat call attempted against a
+    non-loopback configured host sets phi_egress=True on the link audit entry
+    (persisted in state.json); audit --export reports the flagged entry and
+    never prints the old "no PHI ever left the host" claim."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "clinrec.toml").write_text(
+        'ollama_host = "http://10.0.0.5:11434"\n'
+        'ollama_model = "llama3.1:8b-instruct"\n'
+        'state_dir = ".clinrec"\n',
+        encoding="utf-8",
+    )
+    calls = _install_fake_ollama(monkeypatch, chat=_ok_chat)
+    sample = tmp_path / "records"
+    sample.mkdir()
+    (sample / "fax.txt").write_text(
+        "Patient seen 01/15/2024. Dr. Jane Smith noted diabetes.", encoding="utf-8"
+    )
+    res = runner.invoke(app, ["ingest", str(sample)])
+    assert res.exit_code == 0, res.output
+    assert calls["hosts"] == ["http://10.0.0.5:11434"]
+    assert any("diabetes" in p for p in calls["prompts"])
+
+    payload = json.loads((tmp_path / ".clinrec" / "state.json").read_text())
+    link_entries = [e for e in payload["audit_chain"] if e["op"] == "link"]
+    flagged = [e for e in link_entries if e["phi_egress"]]
+    assert flagged, "non-loopback chat attempt must set phi_egress=True"
+
+    out = tmp_path / "audit.jsonl"
+    exp = runner.invoke(app, ["audit", "--export", str(out)])
+    assert exp.exit_code == 0, exp.output
+    assert "phi_egress flags recorded: 1" in exp.stdout
+    assert "no PHI ever left the host" not in exp.stdout
+    assert "no PHI egress" not in exp.stdout
+
+
+def test_cli_ingest_loopback_chat_keeps_phi_egress_false_and_truthful_text(
+    tmp_path, monkeypatch
+):
+    """v0.11.0 m1_fix_phi_egress_attestation — a loopback chat call keeps every
+    link audit entry phi_egress=False, and the ingest summary, TUI header and
+    audit --export message state only that no phi_egress flags were recorded
+    (referencing the README boundary), never the old no-egress PASS claim."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "clinrec.toml").write_text(
+        'ollama_host = "http://127.0.0.1:11434"\n'
+        'ollama_model = "llama3.1:8b-instruct"\n'
+        'state_dir = ".clinrec"\n',
+        encoding="utf-8",
+    )
+    _install_fake_ollama(monkeypatch, chat=_ok_chat)
+    sample = tmp_path / "records"
+    sample.mkdir()
+    (sample / "fax.txt").write_text(
+        "Patient seen 01/15/2024. Dr. Jane Smith noted diabetes.", encoding="utf-8"
+    )
+    res = runner.invoke(app, ["ingest", str(sample)])
+    assert res.exit_code == 0, res.output
+    assert "phi_egress flags recorded: none" in res.stdout
+    assert "no PHI ever left the host" not in res.stdout
+    assert "no PHI egress" not in res.stdout
+
+    payload = json.loads((tmp_path / ".clinrec" / "state.json").read_text())
+    link_entries = [e for e in payload["audit_chain"] if e["op"] == "link"]
+    assert link_entries
+    assert all(e["phi_egress"] is False for e in link_entries)
+
+    exp = runner.invoke(app, ["audit", "--export", str(tmp_path / "audit.jsonl")])
+    assert exp.exit_code == 0, exp.output
+    assert "phi_egress flags recorded: none" in exp.stdout
+    assert "no PHI ever left the host" not in exp.stdout
+    assert "no PHI egress" not in exp.stdout
+
+    tui = runner.invoke(app, ["timeline"], input="q\n")
+    assert tui.exit_code == 0, tui.output
+    assert "phi_egress flags recorded: none" in tui.stdout
+    assert "no PHI egress" not in tui.stdout
+
+
+def test_cli_ingest_merges_persisted_state_and_dedups_refax(tmp_path, monkeypatch):
+    """v0.11.0 m3_fix_ingest_merges_persisted_state — a later ingest merges the
+    persisted timeline and dedup set instead of overwriting them; a re-fax of
+    an earlier record reports duplicates skipped and leaves the state intact."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "clinrec.toml").write_text(
+        'ollama_host = "http://127.0.0.1:1"\n'
+        'ollama_model = "llama3.1:8b-instruct"\n'
+        'state_dir = ".clinrec"\n',
+        encoding="utf-8",
+    )
+    folder_a = tmp_path / "folder_a"
+    folder_a.mkdir()
+    (folder_a / "fax_a.txt").write_text(
+        "01/15/2024. Diabetes. Metformin.", encoding="utf-8"
+    )
+    folder_b = tmp_path / "folder_b"
+    folder_b.mkdir()
+    (folder_b / "fax_b.txt").write_text(
+        "02/20/2024. Hypertension. Lisinopril.", encoding="utf-8"
+    )
+
+    res1 = runner.invoke(app, ["ingest", str(folder_a)])
+    assert res1.exit_code == 0, res1.output
+    res2 = runner.invoke(app, ["ingest", str(folder_b)])
+    assert res2.exit_code == 0, res2.output
+
+    state_path = tmp_path / ".clinrec" / "state.json"
+    payload = json.loads(state_path.read_text())
+    assert len(payload["records"]) == 2
+    assert len(payload["events"]) == 4
+    assert len([e for e in payload["audit_chain"] if e["op"] == "ingest"]) == 2
+    verify = runner.invoke(app, ["audit", "--verify", str(state_path)])
+    assert verify.exit_code == 0, verify.output
+
+    # third ingest: whitespace/case re-fax of folder_a -> duplicate, state unchanged
+    folder_c = tmp_path / "folder_c"
+    folder_c.mkdir()
+    (folder_c / "fax_a_refax.txt").write_text(
+        "  01/15/2024.  DIABETES.  METFORMIN. \n", encoding="utf-8"
+    )
+    res3 = runner.invoke(app, ["ingest", str(folder_c)])
+    assert res3.exit_code == 0, res3.output
+    assert "duplicates skipped" in res3.stdout
+    after = json.loads(state_path.read_text())
+    assert len(after["records"]) == 2
+    assert len(after["events"]) == 4
+    assert after["dedup"]["duplicates_seen"] == 1
+    from clinrec.dedup import content_sha256
+
+    seen = set(after["dedup"]["seen"])
+    assert content_sha256("01/15/2024. Diabetes. Metformin.") in seen
+    assert content_sha256("02/20/2024. Hypertension. Lisinopril.") in seen
+    assert after["audit_chain"] == payload["audit_chain"]
+
+
+def test_cli_ingest_malformed_llm_confidence_falls_back(tmp_path, monkeypatch):
+    """v0.11.0 m7_fix_llm_confidence_malformed_fallback — a JSON reply with a
+    string confidence degrades to the rule-based LinkResult and ingest/eval
+    complete cleanly instead of aborting on ValueError."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "clinrec.toml").write_text(
+        'ollama_host = "http://127.0.0.1:11434"\n'
+        'ollama_model = "llama3.1:8b-instruct"\n'
+        'state_dir = ".clinrec"\n',
+        encoding="utf-8",
+    )
+
+    def bad_chat(_prompt):
+        return {
+            "message": {
+                "content": '{"code": "E11.9", "system": "ICD-10", "confidence": "high"}'
+            }
+        }
+
+    _install_fake_ollama(monkeypatch, chat=bad_chat)
+    sample = tmp_path / "records"
+    sample.mkdir()
+    (sample / "fax.txt").write_text("01/15/2024. Diabetes.", encoding="utf-8")
+    res = runner.invoke(app, ["ingest", str(sample)])
+    assert res.exit_code == 0, res.output
+    assert "Traceback" not in res.output
+    state_path = tmp_path / ".clinrec" / "state.json"
+    assert state_path.exists()
+    payload = json.loads(state_path.read_text())
+    link_entries = [e for e in payload["audit_chain"] if e["op"] == "link"]
+    assert link_entries and all(e["llm_model_id"] == "rule-based" for e in link_entries)
+
+    ev = runner.invoke(app, ["eval"])
+    assert ev.exit_code == 0, ev.output
+    assert "Traceback" not in ev.output
+
+
+def test_cli_ingest_summary_reports_rule_based_fallback_after_probe(
+    tmp_path, monkeypatch
+):
+    """v0.11.0 m8_fix_ingest_summary_observed_engine — list() succeeds but every
+    chat() fails: all links are rule-based and the summary says
+    'rule-based (ollama fallback)', not 'ollama'."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "clinrec.toml").write_text(
+        'ollama_host = "http://127.0.0.1:11434"\n'
+        'ollama_model = "llama3.1:8b-instruct"\n'
+        'state_dir = ".clinrec"\n',
+        encoding="utf-8",
+    )
+
+    def fail_chat(_prompt):
+        raise RuntimeError("model not found")
+
+    calls = _install_fake_ollama(monkeypatch, list_ok=True, chat=fail_chat)
+    sample = tmp_path / "records"
+    sample.mkdir()
+    (sample / "fax.txt").write_text("Diabetes. Metformin.", encoding="utf-8")
+    res = runner.invoke(app, ["ingest", str(sample)])
+    assert res.exit_code == 0, res.output
+    assert calls["models"]  # the cached probe let chat() be attempted
+    assert "rule-based (ollama fallback)" in res.stdout
+    payload = json.loads((tmp_path / ".clinrec" / "state.json").read_text())
+    link_entries = [e for e in payload["audit_chain"] if e["op"] == "link"]
+    assert link_entries and all(e["llm_model_id"] == "rule-based" for e in link_entries)
+
+
+def test_cli_ingest_summary_reports_mixed_engines(tmp_path, monkeypatch):
+    """v0.11.0 m8 — a mix of LLM and rule-based link results reports
+    'ollama + rule-based fallback'."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "clinrec.toml").write_text(
+        'ollama_host = "http://127.0.0.1:11434"\n'
+        'ollama_model = "llama3.1:8b-instruct"\n'
+        'state_dir = ".clinrec"\n',
+        encoding="utf-8",
+    )
+
+    def mixed_chat(prompt):
+        if "metformin" in prompt.lower():
+            raise RuntimeError("model not found")
+        return _ok_chat(prompt)
+
+    _install_fake_ollama(monkeypatch, list_ok=True, chat=mixed_chat)
+    sample = tmp_path / "records"
+    sample.mkdir()
+    (sample / "fax.txt").write_text("Diabetes. Metformin.", encoding="utf-8")
+    res = runner.invoke(app, ["ingest", str(sample)])
+    assert res.exit_code == 0, res.output
+    assert "ollama + rule-based fallback" in res.stdout
+
+
+def test_cli_ingest_summary_reports_all_llm_engines(tmp_path, monkeypatch):
+    """v0.11.0 m8 — when every coded link came from the LLM, the summary keeps
+    the plain 'ollama' label (DATE/PROVIDER rule-based links do not count)."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "clinrec.toml").write_text(
+        'ollama_host = "http://127.0.0.1:11434"\n'
+        'ollama_model = "llama3.1:8b-instruct"\n'
+        'state_dir = ".clinrec"\n',
+        encoding="utf-8",
+    )
+    _install_fake_ollama(monkeypatch, list_ok=True, chat=_ok_chat)
+    sample = tmp_path / "records"
+    sample.mkdir()
+    (sample / "fax.txt").write_text("Diabetes. Metformin.", encoding="utf-8")
+    res = runner.invoke(app, ["ingest", str(sample)])
+    assert res.exit_code == 0, res.output
+    assert "linker engine" in res.stdout
+    assert "ollama" in res.stdout
+    assert "rule-based (ollama" not in res.stdout
+    assert "ollama + rule-based" not in res.stdout
+
+
+def test_cli_ingest_summary_reports_probe_failure(tmp_path, monkeypatch):
+    """v0.11.0 m8 control — when the list() probe fails, the row stays
+    'rule-based (ollama down)' and no chat call is attempted; the rule-based
+    fallback keeps every link phi_egress=False."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "clinrec.toml").write_text(
+        'ollama_host = "http://10.0.0.5:11434"\n'
+        'ollama_model = "llama3.1:8b-instruct"\n'
+        'state_dir = ".clinrec"\n',
+        encoding="utf-8",
+    )
+    calls = _install_fake_ollama(monkeypatch, list_ok=False, chat=_ok_chat)
+    sample = tmp_path / "records"
+    sample.mkdir()
+    (sample / "fax.txt").write_text("Diabetes. Metformin.", encoding="utf-8")
+    res = runner.invoke(app, ["ingest", str(sample)])
+    assert res.exit_code == 0, res.output
+    assert calls["models"] == []  # no chat attempted
+    assert "rule-based (ollama down)" in res.stdout
+    payload = json.loads((tmp_path / ".clinrec" / "state.json").read_text())
+    link_entries = [e for e in payload["audit_chain"] if e["op"] == "link"]
+    assert link_entries
+    assert all(e["phi_egress"] is False for e in link_entries)
+
+
+def test_cli_eval_uses_configured_ollama_host_and_model(tmp_path, monkeypatch):
+    """v0.11.0 m9_fix_eval_uses_ollama_config — eval resolves ollama_host and
+    ollama_model from clinrec.toml like ingest and never contacts the default
+    host/model when configured otherwise."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "clinrec.toml").write_text(
+        'ollama_host = "http://127.0.0.1:1"  # dead on purpose\n'
+        'ollama_model = "custom-model"  # configured\n'
+        'state_dir = ".clinrec"\n',
+        encoding="utf-8",
+    )
+    calls = _install_fake_ollama(monkeypatch, chat=_ok_chat)
+    res = runner.invoke(app, ["eval"])
+    assert res.exit_code == 0, res.output
+    assert calls["hosts"] == ["http://127.0.0.1:1"]
+    assert set(calls["models"]) == {"custom-model"}
+    assert "llama3.1:8b-instruct" not in calls["models"]
+
+
+def test_cli_config_inline_comments_parse_correctly(tmp_path, monkeypatch):
+    """v0.11.0 m10_fix_config_inline_toml_comments — TOML inline comments and a
+    hand-edited state_dir parse with TOML rules; the state goes to the real
+    directory name, not a comment-polluted one."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "clinrec.toml").write_text(
+        'ollama_host = "http://127.0.0.1:1"  # on-prem box\n'
+        'ollama_model = "custom-model"  # local model\n'
+        'state_dir = "custom-state"  # local\n',
+        encoding="utf-8",
+    )
+    sample = tmp_path / "records"
+    sample.mkdir()
+    (sample / "fax.txt").write_text("Diabetes.", encoding="utf-8")
+    res = runner.invoke(app, ["ingest", str(sample)])
+    assert res.exit_code == 0, res.output
+    assert (tmp_path / "custom-state" / "state.json").exists()
+    assert not (tmp_path / ".clinrec").exists()
+
+
+def test_cli_config_malformed_toml_clean_error(tmp_path, monkeypatch):
+    """v0.11.0 m10 — malformed TOML is a clean error naming clinrec.toml."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "clinrec.toml").write_text(
+        'ollama_host = "http://127.0.0.1:1\n', encoding="utf-8"
+    )
+    sample = tmp_path / "records"
+    sample.mkdir()
+    (sample / "fax.txt").write_text("Diabetes.", encoding="utf-8")
+    res = runner.invoke(app, ["ingest", str(sample)])
+    assert res.exit_code == 1, res.output
+    assert "clinrec.toml" in res.stdout
+    assert "Traceback" not in res.output
+
+
+def test_cli_config_non_string_value_clean_error(tmp_path, monkeypatch):
+    """v0.11.0 m10 — a non-string known config value is a clean error naming
+    clinrec.toml rather than a silently corrupted value."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "clinrec.toml").write_text("ollama_model = 123\n", encoding="utf-8")
+    sample = tmp_path / "records"
+    sample.mkdir()
+    (sample / "fax.txt").write_text("Diabetes.", encoding="utf-8")
+    res = runner.invoke(app, ["ingest", str(sample)])
+    assert res.exit_code == 1, res.output
+    assert "clinrec.toml" in res.stdout
+    assert "Traceback" not in res.output

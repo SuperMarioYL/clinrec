@@ -51,7 +51,7 @@ python -m pip install -e .
 python examples/presentation_demo.py
 ```
 
-The script creates three fictional TXT files, one differing only in case and whitespace. The observed run retains two records, skips one duplicate, and produces three events and thirteen intact audit entries with the rule-based linker. This run uses regex NER fallback; an installed medspaCy environment is identified in ner_engine.
+The script creates three fictional TXT files, one differing only in case and whitespace. The observed run retains two records, skips one duplicate, and produces three events and thirteen intact audit entries with the rule-based linker. This run uses medspaCy; when medspaCy is unavailable the regex fallback is reported in ner_engine.
 
 ## Usage
 
@@ -64,7 +64,7 @@ clinrec audit --export audit.jsonl
 clinrec eval --gold tests/gold.jsonl
 ```
 
-These commands may contact the configured Ollama service. Validate the environment and output with fictional data before integrating your workflow. This demo does not exercise remote services, OCR or gold-set evaluation.
+These commands may contact the configured Ollama service. `clinrec eval` uses the same `ollama_host` and `ollama_model` from `clinrec.toml` as ingest. Re-running `clinrec ingest` in the same `state_dir` merges new records into the persisted timeline and deduplicates re-faxes against the stored hashes. Validate the environment and output with fictional data before integrating your workflow. This demo does not exercise remote services, OCR or gold-set evaluation.
 
 ## Capabilities and integrations
 
@@ -86,19 +86,21 @@ These commands may contact the configured Ollama service. Validate the environme
 
 ## Configuration and limits
 
+`clinrec.toml` is parsed as TOML (inline `#` comments are supported; malformed TOML or a non-string value is a clean error).
+
 | clinrec.toml key | Default |
 |---|---|
 | ollama_host | http://127.0.0.1:11434 |
 | ollama_model | llama3.1:8b-instruct |
 | state_dir | .clinrec |
 
-The default model endpoint is loopback, but the code accepts other configured hosts; it does not enforce network isolation or monitor egress. phi_egress is an audit field, and False is not evidence that no data left the host.
+The default model endpoint is loopback, and a chat call attempted against another configured host is recorded with `phi_egress=true`. The code still does not enforce network isolation or monitor egress; phi_egress is an audit field, and False is not evidence that no data left the host.
 
 Deduplication collapses whitespace and case; it is not fuzzy semantic matching. The PDF path does not automatically OCR pages lacking a text layer; extraction failures may be logged and skipped. Entity rules and code mappings are limited, date association is heuristic, and evidence spans need source review.
 
 ## Recorded demo
 
-A constructed local v0.8.0 example. A reserved, non-listening loopback port makes the real linker use its implemented rule fallback; no model is called. Results do not validate clinical records, OCR, model quality or regulatory requirements.
+A constructed local v0.11.0 example. A reserved, non-listening loopback port makes the real linker use its implemented rule fallback; no model is called. Results do not validate clinical records, OCR, model quality or regulatory requirements.
 
 [Inputs, commands and complete output](docs/demo-results.json)
 
