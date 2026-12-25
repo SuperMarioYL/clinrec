@@ -31,7 +31,7 @@ def _write_sample(folder: Path) -> None:
 def test_cli_version():
     res = runner.invoke(app, ["version"])
     assert res.exit_code == 0
-    assert "0.10.0" in res.stdout
+    assert "0.11.0" in res.stdout
 
 
 def test_cli_version_flag():
@@ -39,7 +39,7 @@ def test_cli_version_flag():
     subcommand and reports the same number."""
     res = runner.invoke(app, ["--version"])
     assert res.exit_code == 0
-    assert "0.10.0" in res.stdout
+    assert "0.11.0" in res.stdout
 
 
 def test_cli_init_writes_config(tmp_path, monkeypatch):
@@ -517,3 +517,31 @@ def test_cli_audit_corrupt_state_clean_error(tmp_path, monkeypatch):
     assert res.exit_code == 1, res.output
     assert "could not read state" in res.stdout
     assert "Traceback" not in res.output
+
+
+def test_cli_timeline_json_mixed_historical_current_is_active(tmp_path, monkeypatch):
+    """v0.11.0 m2_fix_event_status_per_span_historical — a merged event whose
+    evidence holds both a historical mention and a current non-negated mention
+    must be ACTIVE, not RESOLVED. Previously one historical span in the group
+    flipped the whole I48.91 event to "resolved" and discarded the current
+    mention in the status decision.
+    """
+    monkeypatch.chdir(tmp_path)
+    sample = tmp_path / "records"
+    sample.mkdir()
+    (sample / "encounter.txt").write_text(
+        "2024-01-15. Patient reports history of atrial fibrillation. "
+        "Assessment: atrial fibrillation — rate controlled on metoprolol. Continue warfarin.",
+        encoding="utf-8",
+    )
+    res = runner.invoke(app, ["ingest", str(sample)])
+    assert res.exit_code == 0, res.output
+    res = runner.invoke(app, ["timeline", "--json"])
+    assert res.exit_code == 0, res.output
+    events = json.loads(res.stdout)
+    afib = [ev for ev in events if ev["normalized_code"] == "I48.91"]
+    assert afib, f"no I48.91 event in {events}"
+    assert afib[0]["status"] == "active"
+    # both non-negated mentions remain attached as evidence spans
+    non_negated = [s for s in afib[0]["evidence_spans"] if not s["is_negated"]]
+    assert len(non_negated) == 2

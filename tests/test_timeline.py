@@ -3,19 +3,22 @@ from __future__ import annotations
 
 import hashlib
 from datetime import date
+from types import SimpleNamespace
 
 import pytest
 
-from clinrec.audit import AuditChain, OP_ASSEMBLE, OP_LINK
+from clinrec.audit import AuditChain, OP_ASSEMBLE, OP_LINK, sha256_text
 from clinrec.llm import Linker
 from clinrec.models import (
     CodeSystem,
     EntityType,
     EventStatus,
+    EvidenceSpan,
+    RawEntity,
     Record,
 )
 from clinrec.resolve import EntityExtractor
-from clinrec.timeline import TimelineAssembler, parse_date
+from clinrec.timeline import TimelineAssembler, _event_status, parse_date
 
 
 def _sha(text: str) -> str:
@@ -142,6 +145,95 @@ def test_assemble_no_history_of_diabetes_is_negated():
     diabetes = next(ev for ev in tl.events if ev.normalized_code == "E11.9")
     assert diabetes.status == EventStatus.NEGATED
     assert all(s.is_negated for s in diabetes.evidence_spans)
+
+
+@pytest.mark.parametrize(
+    "negated,historical,expected",
+    [
+        # v0.11.0 m2_fix_event_status_per_span_historical
+        ([False, False], [True, False], EventStatus.ACTIVE),  # mixed hist/current
+        ([False], [True], EventStatus.RESOLVED),  # historical-only
+        ([False], [False], EventStatus.ACTIVE),  # current-only
+        ([True], [True], EventStatus.NEGATED),  # all-negated wins over historical
+        ([False, True], [True, True], EventStatus.RESOLVED),  # every non-negated hist
+    ],
+)
+def test_event_status_per_span_historical(negated, historical, expected):
+    spans = [
+        EvidenceSpan(
+            source_record_id="r",
+            text_span="x",
+            start=i,
+            end=i + 1,
+            is_negated=n,
+        )
+        for i, n in enumerate(negated)
+    ]
+    assert _event_status(spans, historical) == expected
+
+
+def test_assemble_mixed_historical_current_mention_is_active():
+    """v0.11.0 m2_fix_event_status_per_span_historical — a merged event with
+    both a historical mention and a current non-negated mention is ACTIVE.
+    Previously the single group-level historical flag flipped the I48.91 event
+    to RESOLVED, discarding the current mention (and its evidence) from the
+    status decision.
+    """
+    r = _record(
+        "2024-01-15. Patient reports history of atrial fibrillation. "
+        "Assessment: atrial fibrillation — rate controlled on metoprolol. Continue warfarin."
+    )
+    asm = TimelineAssembler(
+        extractor=EntityExtractor(),
+        linker=Linker(host="http://127.0.0.1:1"),
+        audit=AuditChain(),
+    )
+    tl = asm.assemble([r])
+    afib = next(ev for ev in tl.events if ev.normalized_code == "I48.91")
+    assert afib.status == EventStatus.ACTIVE
+    non_negated = [s for s in afib.evidence_spans if not s.is_negated]
+    assert len(non_negated) == 2
+
+
+def test_assemble_propagates_link_phi_egress_flag():
+    """v0.11.0 m1_fix_phi_egress_attestation — the link audit entry records the
+    linker's phi_egress flag (an attempted non-loopback chat call) instead of
+    hardcoding False. A loopback/rule-based LinkResult without the flag keeps
+    the default False (covered by test_assemble_phi_egress_invariant_holds)."""
+
+    class _StubExtractor:
+        uses_medspacy = False
+
+        def extract(self, text, source_record_id):
+            return [
+                RawEntity(
+                    entity_type=EntityType.CONDITION,
+                    text_span="diabetes",
+                    start=0,
+                    end=8,
+                    source_record_id=source_record_id,
+                )
+            ]
+
+    class _EgressLinker:
+        def link(self, span, entity_type):
+            return SimpleNamespace(
+                normalized_code="E11.9",
+                code_sys=CodeSystem.ICD10,
+                confidence=0.7,
+                llm_model_id="llama3.1:8b-instruct",
+                prompt_sha256=sha256_text("prompt"),
+                output_sha256=sha256_text("output"),
+                phi_egress=True,
+            )
+
+    audit = AuditChain()
+    asm = TimelineAssembler(extractor=_StubExtractor(), linker=_EgressLinker(), audit=audit)
+    tl = asm.assemble([_record("diabetes")])
+    link_entries = [e for e in tl.audit_chain if e.op == OP_LINK]
+    assert link_entries
+    assert all(e.phi_egress for e in link_entries)
+    assert audit.verify_invariant() is False
 
 
 def test_assemble_populates_audit_chain():

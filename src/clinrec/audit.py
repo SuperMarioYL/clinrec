@@ -3,9 +3,11 @@
 For every extraction step (OCR → NER → link → assemble) the audit chain
 records the sha-256 of the input and output, the on-prem model id that
 produced it, the sha-256 of the prompt fed to that model, and a
-``phi_egress`` flag that is the primitive's invariant: **always False**,
-because the LLM linker runs on-prem and no input or output ever leaves
-the host. A regulator can replay every step from these local artifacts.
+``phi_egress`` flag recording whether a step attempted a chat call against a
+non-loopback host. The flag defaults to False; a False value is not an
+enforcement claim — the code neither enforces network isolation nor monitors
+egress (see README). A regulator can replay every step from these local
+artifacts.
 
 ``clinrec audit --export audit.jsonl`` writes one JSON object per line.
 """
@@ -50,13 +52,14 @@ class AuditChain:
         llm_model_id: str = "rule-based",
         prompt_sha256: str = "",
         output_sha256: str = "",
-        phi_egress: bool = False,  # invariant: always False
+        phi_egress: bool = False,  # recorded egress flag (not an enforcement claim)
     ) -> AuditEntry:
-        """Append one entry. ``phi_egress`` defaults to False and must stay False.
+        """Append one entry. ``phi_egress`` defaults to False and is recorded as
+        given (a link step that attempts a non-loopback chat call sets it True).
 
-        The ``phi_egress`` parameter exists only so a future cloud-egress
-        detector could flag a regression; the current primitive guarantees
-        it is False for every op (no PHI ever leaves the host).
+        The flag is an audit record, not a network guarantee: the code neither
+        enforces network isolation nor monitors egress, so a stored False is
+        not evidence that no data left the host (see README).
 
         v0.3.0 — tamper-evidence: each entry's ``chain_hash`` incorporates
         the predecessor's ``chain_hash``, forming a linked hash chain. A
@@ -119,7 +122,7 @@ class AuditChain:
         return iter(self._entries)
 
     def verify_invariant(self) -> bool:
-        """Return True iff no entry ever flagged PHI egress (primitive guarantee)."""
+        """Return True iff no entry records ``phi_egress=True``."""
         return all(not e.phi_egress for e in self._entries)
 
     def verify_chain_integrity(self) -> bool:

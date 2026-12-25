@@ -126,7 +126,7 @@ def _nearest_date(
     return best
 
 
-def _event_status(spans: list[EvidenceSpan], historical: bool) -> EventStatus:
+def _event_status(spans: list[EvidenceSpan], historical_flags: list[bool]) -> EventStatus:
     """Resolve a merged event's status from its evidence spans.
 
     v0.5.0 — fix-event-status-historical-negated: the all-negated check
@@ -137,12 +137,24 @@ def _event_status(spans: list[EvidenceSpan], historical: bool) -> EventStatus:
     condition the record denies. Now an all-negated event is NEGATED first;
     the historical -> RESOLVED logic only applies when at least one span is
     not negated.
+
+    v0.11.0 — m2_fix_event_status_per_span_historical: ``historical_flags`` is
+    one flag per evidence span (aligned with ``spans``), not a single
+    group-level boolean. A merged event is RESOLVED only when every
+    non-negated span is historical; if any non-negated span is current the
+    event is ACTIVE, so a current mention is not masked by a historical span
+    of the same code/onset. All-negated precedence is unchanged.
     """
     if not spans:
         return EventStatus.UNKNOWN
     if all(s.is_negated for s in spans):
         return EventStatus.NEGATED
-    if historical:
+    non_negated_flags = [
+        flag
+        for span, flag in zip(spans, historical_flags, strict=True)
+        if not span.is_negated
+    ]
+    if all(non_negated_flags):
         return EventStatus.RESOLVED
     return EventStatus.ACTIVE
 
@@ -158,7 +170,9 @@ class TimelineAssembler:
     ) -> None:
         self.extractor = extractor or EntityExtractor()
         self.linker = linker or Linker()
-        self.audit = audit or AuditChain()
+        # AuditChain defines __len__, so an empty chain is falsy; an explicit
+        # caller-owned chain must still be the one that records the assembly.
+        self.audit = audit if audit is not None else AuditChain()
 
     # -- per-record NER + link ------------------------------------------------
 
@@ -184,6 +198,11 @@ class TimelineAssembler:
                 llm_model_id=lr.llm_model_id,
                 prompt_sha256=lr.prompt_sha256,
                 output_sha256=lr.output_sha256,
+                # v0.11.0 — m1_fix_phi_egress_attestation: carry the linker's
+                # egress flag (a chat call attempted against a non-loopback
+                # host) onto the link audit entry. getattr keeps the timeline
+                # compatible until LinkResult exposes the field.
+                phi_egress=bool(getattr(lr, "phi_egress", False)),
             )
             out.append(
                 Entity(
@@ -243,6 +262,9 @@ class TimelineAssembler:
                     llm_model_id=lr.llm_model_id,
                     prompt_sha256=lr.prompt_sha256,
                     output_sha256=lr.output_sha256,
+                    # v0.11.0 — m1_fix_phi_egress_attestation: propagate the
+                    # linker's egress flag (see resolve_record).
+                    phi_egress=bool(getattr(lr, "phi_egress", False)),
                 )
                 all_entities.append(
                     Entity(
@@ -322,8 +344,8 @@ class TimelineAssembler:
                 )
                 for e in group
             ]
-            historical = self._looks_historical(group, record_text_map)
-            status = _event_status(spans, historical)
+            historical_flags = self._historical_flags(group, record_text_map)
+            status = _event_status(spans, historical_flags)
             audit_id = self.audit.record(
                 op=OP_ASSEMBLE,
                 input_sha256=sha256_text("|".join(e.entity_id for e in group)),
@@ -345,19 +367,24 @@ class TimelineAssembler:
         events.sort(key=lambda ev: (ev.onset_date or date.min, ev.normalized_code))
         return events
 
-    def _looks_historical(
+    def _historical_flags(
         self,
         group: list[Entity],
         record_text_map: dict[str, str],
-    ) -> bool:
-        """Heuristic: any evidence span preceded by a historical cue."""
+    ) -> list[bool]:
+        """Per-span historical heuristic, aligned with ``group``.
+
+        v0.11.0 — m2_fix_event_status_per_span_historical: return one flag per
+        evidence span instead of a single group-level boolean so a current
+        mention is not overridden by a historical span in the same merged
+        event (see ``_event_status``).
+        """
         from .resolve import _span_historical  # local import to avoid cycle
 
-        for e in group:
-            text = record_text_map.get(e.source_record_id, "")
-            if _span_historical(text, e.start, e.end):
-                return True
-        return False
+        return [
+            _span_historical(record_text_map.get(e.source_record_id, ""), e.start, e.end)
+            for e in group
+        ]
 
 
 __all__ = [
